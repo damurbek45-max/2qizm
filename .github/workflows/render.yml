@@ -1,0 +1,105 @@
+name: Render Part 2
+
+on:
+  push:
+    branches: [main, master]
+    paths: ['project.zip', '.github/workflows/render.yml']
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'preview = 13 short test clips, full = whole film'
+        type: choice
+        options: [full, preview]
+        default: full
+      percent:
+        description: 'Resolution percent (100 = 720x1280)'
+        default: '100'
+      samples:
+        description: 'Cycles samples (32 good, 64 best)'
+        default: '32'
+
+env:
+  MODE: ${{ inputs.mode || 'full' }}
+  PERCENT: ${{ inputs.percent || '100' }}
+  SAMPLES: ${{ inputs.samples || '32' }}
+  BLENDER_URL: https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project (inside the runner)
+        run: unzip -q project.zip -d project && ls project
+      - id: m
+        run: python3 project/make_matrix.py >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q project.zip -d project
+      - name: System libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 libegl1 ffmpeg
+      - name: Cache Blender
+        id: cb
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-4.2.3
+      - name: Download Blender
+        if: steps.cb.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/blender
+          curl -sL "$BLENDER_URL" | tar xJ -C ~/blender --strip-components=1
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }}
+        run: |
+          ~/blender/blender -b -noaudio -P project/build_scene.py -- ${{ matrix.start }} ${{ matrix.end }} out/ $PERCENT $SAMPLES 2>&1 | tail -n 60
+          ls -la out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.id }}
+          path: out/
+          retention-days: 7
+
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        run: unzip -q project.zip -d project
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+      - name: Join and add subtitles
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          find "$PWD/chunks" -name '*.mp4' | sort -V | sed "s/^/file '/;s/$/'/" > list.txt
+          cat list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt -c copy joined.mp4
+          if [ "$MODE" = "full" ]; then
+            python3 project/subs.py subs.ass
+            ffmpeg -y -i joined.mp4 -vf "ass=subs.ass" -c:v libx264 -crf 17 -pix_fmt yuv420p part2_final.mp4
+          else
+            cp joined.mp4 part2_preview.mp4
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part2-video
+          path: |
+            part2_final.mp4
+            part2_preview.mp4
+          if-no-files-found: ignore
